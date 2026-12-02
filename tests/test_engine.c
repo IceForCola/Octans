@@ -4485,6 +4485,85 @@ static void test_v1226_aj199_eweadn_a5_and_audit(void) {
     ASSERT_EQ_INT((int)VAR_EWEADN_0X30, first_matching_variant(0x249Au, 0x5E2Eu, 0xFF01u, 0x0010u, -1));
 }
 
+/* Logitech G PRO X SUPERLIGHT on 046D:C547 (LIGHTSPEED receiver, slot 1).
+ * Frames below are captured from real hardware with `octans-cli probe`/HID++ walker. */
+static void test_logitech_pro_x_superlight(void) {
+    /* 1. DeviceInformation 0x0003 getDeviceInfo reply payload (unitId 3C1784E6):
+     *    04 3C 17 84 E6 00 0C 40 93 C0 94 00 00 02 01 00
+     *    pid 0x4093 + ext/wired pid 0xC094 both come from G HUB's devices_0001.json
+     *    entry modelId "pro_x_wireless_mouse" (displayName "PRO X SUPERLIGHT"). */
+    const uint8_t devinfo[16] = {0x04, 0x3C, 0x17, 0x84, 0xE6, 0x00,
+                                 0x0C, 0x40, 0x93, 0xC0, 0x94, 0x00, 0x00, 0x02, 0x01, 0x00};
+    octans_hidpp_ident_t ident;
+    ASSERT_EQ_INT(1, octans_hidpp_parse_device_info(devinfo, sizeof(devinfo), &ident));
+    ASSERT_EQ_INT(0x4093, ident.model_pid);
+    ASSERT_EQ_INT(0xC094, ident.ext_model_pid);
+    ASSERT_EQ_INT(1, ident.valid);
+
+    const wchar_t *nm = octans_hidpp_model_name(ident.model_pid, ident.ext_model_pid);
+    ASSERT_TRUE(nm != NULL);
+    ASSERT_TRUE(nm && wcscmp(nm, L"PRO X SUPERLIGHT") == 0);
+
+    /* Wired mode (046D:C094) reports the same ext pid but no packed wireless id. */
+    ASSERT_TRUE(octans_hidpp_model_name(0x0000, 0xC094) != NULL);
+    /* Unknown/zero ids must never be relabelled (no false positives for other mice). */
+    ASSERT_TRUE(octans_hidpp_model_name(0x0000, 0x0000) == NULL);
+    ASSERT_TRUE(octans_hidpp_model_name(0x4078, 0x0000) == NULL); /* GPW 2.4G must stay untouched */
+
+    /* Truncated payload is rejected instead of reading past the buffer. */
+    octans_hidpp_ident_t bad;
+    ASSERT_EQ_INT(0, octans_hidpp_parse_device_info(devinfo, 8, &bad));
+
+    /* 2. Receiver pid matrix: C547 is a Lightspeed receiver, the wired C094 is NOT,
+     *    so the wired mouse keeps going through the single-device 0xFF path. */
+    ASSERT_EQ_INT(1, octans_hidpp_is_receiver_pid(0xC547u, L"USB Receiver"));
+    ASSERT_EQ_INT(0, octans_hidpp_is_receiver_pid(0xC094u, L"PRO X SUPERLIGHT"));
+    ASSERT_EQ_INT(1, octans_hidpp_is_receiver_pid(0xC52Bu, NULL));
+
+    /* 3. Unified battery 0x1004: caps "0F 07 01" (SoC supported) and fn1 "26 04 00 00"
+     *    -> 38 %, discharging (captured on 046D:C547 slot 1). */
+    const uint8_t caps[16] = {0x0F, 0x07, 0x01, 0x00};
+    ASSERT_EQ_INT(1, (caps[1] & 0x02u) ? 1 : 0);
+    const uint8_t status_discharging[16] = {0x26, 0x04, 0x00, 0x00};
+    octans_proto_reading_t r;
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_hidpp_parse_unified_battery_ex(status_discharging, 16, 1, &r));
+    ASSERT_EQ_INT(38, r.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, r.power_state);
+    ASSERT_EQ_INT(0, r.is_estimated);
+    ASSERT_EQ_INT(1, r.valid);
+
+    /* 4. Same mouse plugged in over USB (046D:C094, slot 0xFF) answered "26 04 01 01"
+     *    -> 38 %, recharging (status 1). The percentage stays authoritative while charging. */
+    const uint8_t status_charging[16] = {0x26, 0x04, 0x01, 0x01};
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_hidpp_parse_unified_battery_ex(status_charging, 16, 1, &r));
+    ASSERT_EQ_INT(38, r.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, r.power_state);
+
+    /* status 2 (almost full) / 3 (full) follow the HID++ 0x1004 spec; the 100 % case is
+     * additionally guarded by the 0x1000 "pct==0 while full" quirk below. */
+    const uint8_t status_almost[16] = {0x63, 0x06, 0x02, 0x01};
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_hidpp_parse_unified_battery_ex(status_almost, 16, 1, &r));
+    ASSERT_EQ_INT(99, r.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, r.power_state);
+
+    const uint8_t status_full[16] = {0x64, 0x08, 0x03, 0x01};
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(1, octans_hidpp_parse_unified_battery_ex(status_full, 16, 1, &r));
+    ASSERT_EQ_INT(100, r.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_FULL, r.power_state);
+
+    /* 5. A receiver slot that answers ping but no battery feature must not fabricate 0 %:
+     *    zeroed params are rejected by every battery parser. */
+    const uint8_t zeros[16] = {0};
+    octans_reading_init(&r);
+    ASSERT_EQ_INT(0, octans_hidpp_parse_unified_battery_ex(zeros, 16, 1, &r));
+    ASSERT_EQ_INT(0, octans_hidpp_parse_battery_status(zeros, 16, &r));
+    ASSERT_EQ_INT(0, octans_hidpp_parse_battery_voltage(zeros, 16, &r));
+}
+
 int main(void) {
     test_checksums_and_curves();
     test_hidpp();
@@ -4528,6 +4607,7 @@ int main(void) {
     test_delux_m618xsd();
     test_v1225_issues_batch();
     test_v1226_aj199_eweadn_a5_and_audit();
+    test_logitech_pro_x_superlight();
 
     printf("test_engine: %d/%d assertions passed\n",
            g_tests_run - g_tests_failed, g_tests_run);

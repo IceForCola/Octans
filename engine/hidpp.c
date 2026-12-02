@@ -140,6 +140,39 @@ int octans_hidpp_classify_model_id(const char *model_id, octans_device_kind_t *o
     return 0;
 }
 
+int octans_hidpp_parse_device_info(const uint8_t *params, size_t len, octans_hidpp_ident_t *out) {
+    if (!params || !out || len < 11) return 0;
+    memset(out, 0, sizeof(*out));
+    memcpy(out->model_id, params + 6, 6);
+    out->model_id[6] = '\0';
+    out->model_pid = (uint16_t)(((uint16_t)params[7] << 8) | params[8]);
+    out->ext_model_pid = (uint16_t)(((uint16_t)params[9] << 8) | params[10]);
+    out->valid = 1;
+    return 1;
+}
+
+const wchar_t *octans_hidpp_model_name(uint16_t model_pid, uint16_t ext_model_pid) {
+    /* Every entry below is backed by the official G HUB device database
+     * (core/data/devices/devices_0001.json), which lists the wired pid and the
+     * wireless model id for the same modelId. Never guess ids here: an unknown
+     * device must fall back to the firmware-reported name. */
+    static const struct {
+        uint16_t pid;
+        uint16_t ext_pid;
+        const wchar_t *name;
+    } models[] = {
+        {OCTANS_ENC16(0x4093, 21), OCTANS_ENC16(0xC094, 21), L"PRO X SUPERLIGHT"},
+    };
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); ++i) {
+        uint16_t pid = octans_dec16(models[i].pid, 21u);
+        uint16_t ext = octans_dec16(models[i].ext_pid, 21u);
+        if ((model_pid && model_pid == pid) || (ext_model_pid && ext_model_pid == ext)) {
+            return models[i].name;
+        }
+    }
+    return NULL;
+}
+
 int octans_hidpp_parse_unified_battery_ex(const uint8_t *params,
                                           size_t len,
                                           int soc_supported,
@@ -389,6 +422,7 @@ typedef struct hidpp_channel {
     uint8_t swid_idx;
     int last_err;
     int last_err_is_v10;
+    int last_wrote;
     uint8_t last_err_code;
 } hidpp_channel_t;
 
@@ -402,6 +436,7 @@ static int hidpp_xfer_once(hidpp_channel_t *ch,
                            uint8_t out_params[16]) {
     ch->last_err = 0;
     ch->last_err_is_v10 = 0;
+    ch->last_wrote = 0;
     ch->last_err_code = 0;
     ch->swid_idx = (uint8_t)((ch->swid_idx + 1u) % 6u);
     uint8_t swid = g_swids[ch->swid_idx];
@@ -415,6 +450,7 @@ static int hidpp_xfer_once(hidpp_channel_t *ch,
     if (octans_hid_write_output(&ch->long_dev, req, sizeof(req)) < 0) {
         return 0;
     }
+    ch->last_wrote = 1;
 
     ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
     while (GetTickCount64() < deadline) {
@@ -528,11 +564,19 @@ static int hidpp_read_identity(hidpp_channel_t *ch,
                 snprintf(out_unitid, uid_cap, "hidpp:%02x%02x%02x%02x",
                          ans[1], ans[2], ans[3], ans[4]);
             }
-            char model_str[12];
-            memcpy(model_str, ans + 5, 11);
-            model_str[11] = '\0';
-            int cls = octans_hidpp_classify_model_id(model_str, out_kind);
-            if (cls < 0) no_battery = 1;
+            octans_hidpp_ident_t ident;
+            if (octans_hidpp_parse_device_info(ans, 16, &ident)) {
+                int cls = octans_hidpp_classify_model_id(ident.model_id, out_kind);
+                if (cls < 0) no_battery = 1;
+                /* Modern mice use a packed binary modelId, so the ASCII prefix classifier
+                 * above never matches; the official product table is the reliable source. */
+                const wchar_t *official = octans_hidpp_model_name(ident.model_pid, ident.ext_model_pid);
+                if (official) {
+                    wcsncpy(out_name, official, name_cap - 1);
+                    out_name[name_cap - 1] = L'\0';
+                    if (out_kind && *out_kind == OCTANS_DEV_UNKNOWN) *out_kind = OCTANS_DEV_MOUSE;
+                }
+            }
         }
     }
     return no_battery ? -1 : 0;
@@ -604,6 +648,15 @@ static int hidpp_query_slot(hidpp_channel_t *ch,
     if (!ping_ok && ch->last_err && !ch->last_err_is_v10 && ch->last_err_code == 0x0Bu) {
         Sleep(80);
         ping_ok = hidpp_xfer(ch, slot, 0x00u, 0x01u, NULL, 0, 800u, ping_ans);
+    }
+
+    /* Parked 2.4G mice (PRO X SUPERLIGHT measured on 046D:C547) silently swallow the first
+     * packet while the receiver wakes them: no reply and no HID++ error frame, then the
+     * retried ping answers in ~600-900 ms. Without this second chance a single 15 s poll
+     * window is lost and the UI flickers into a false Sleeping state. */
+    if (!ping_ok && !ch->last_err && ch->last_wrote) {
+        Sleep(60);
+        ping_ok = hidpp_xfer(ch, slot, 0x00u, 0x01u, NULL, 0, 1200u, ping_ans);
     }
 
     if (!ping_ok && ch->last_err) {

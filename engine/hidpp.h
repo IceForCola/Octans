@@ -51,6 +51,33 @@ int octans_hidpp_parse_v10_reg0f(const uint8_t *params, size_t len, octans_proto
  *  Returns 1 if kind matched, -1 if non-battery (GAMEPAD./WHEEL.), 0 if unrecognized. */
 int octans_hidpp_classify_model_id(const char *model_id, octans_device_kind_t *out_kind);
 
+/** Decoded DeviceInformation (0x0003) getDeviceInfo payload. */
+typedef struct octans_hidpp_ident {
+    char model_id[7];       /**< 6-byte modelId field, NUL-terminated (may be ASCII or binary). */
+    uint16_t model_pid;     /**< Product id packed in the modelId, e.g. 0x4093. */
+    uint16_t ext_model_pid; /**< Wired/alternate product id, e.g. 0xC094. */
+    int valid;
+} octans_hidpp_ident_t;
+
+/**
+ * Parse a 0x0003 getDeviceInfo reply payload (bytes after the 4-byte HID++ header).
+ *
+ * Hardware reference (PRO X SUPERLIGHT, receiver 046D:C547, slot 1):
+ *   04 3C1784E6 00 0C 4093 C094 00 00 02 01 00
+ *   |  unitId   |  |modelId   |  |   caps   |
+ * Both 0x4093 (wireless model id) and 0xC094 (wired USB pid) match the official
+ * G HUB device database entry "046d_4093" / "046d_c094" for modelId
+ * "pro_x_wireless_mouse" (displayName "PRO X SUPERLIGHT").
+ */
+int octans_hidpp_parse_device_info(const uint8_t *params, size_t len, octans_hidpp_ident_t *out);
+
+/**
+ * Return the official product name for a model id pair, or NULL when unknown.
+ * Matches either the packed product id or the extended (wired) product id so the
+ * same table works for 2.4G, wired and Bluetooth transports.
+ */
+const wchar_t *octans_hidpp_model_name(uint16_t model_pid, uint16_t ext_model_pid);
+
 /** Pure parser for G535/G533 long headset charge register reply (10 slot 05 reg mv_hi mv_lo state). */
 int octans_hidpp_parse_headset_reg(const uint8_t *frame, size_t len, octans_proto_reading_t *out);
 
